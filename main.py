@@ -353,18 +353,23 @@ def _lookup_owner(c,last10):
         except Exception: pass
         return None
 
-def _user_owns(c,uid,last10):
-    if DATABASE_URL:
-        row=c.execute("SELECT 1 FROM logs WHERE user_id=? AND RIGHT(REGEXP_REPLACE(COALESCE(phone,''),'[^0-9]','','g'),10)=? LIMIT 1",(uid,last10)).fetchone()
-    else:
-        row=c.execute("SELECT 1 FROM logs WHERE user_id=? AND substr(replace(replace(replace(phone,'+',''),' ',''),'-',''),-10)=? LIMIT 1",(uid,last10)).fetchone()
-    if row: return True
+def _owner_map(c):
+    """{last 10 digits: user_id}. Same rule for admin and HR: latest send log, then saved contact, then stored message."""
+    own={}
+    def _own(ph,uid,force=False):
+        k=re.sub(r'\D','',str(ph or ''))[-10:]
+        if k and uid and (force or k not in own): own[k]=uid
+    for x in c.execute("SELECT phone,user_id FROM logs WHERE created_at>=? AND COALESCE(phone,'')<>'' ORDER BY id ASC",(_chat_cutoff(),)).fetchall(): _own(x['phone'],x['user_id'],True)
     try:
-        if c.execute("SELECT 1 FROM chat_contacts WHERE phone=? AND user_id=? LIMIT 1",(last10,uid)).fetchone(): return True
+        for x in c.execute("SELECT phone,user_id FROM chat_contacts").fetchall(): _own(x['phone'],x['user_id'])
     except Exception:
         try: c.rollback()
         except Exception: pass
-    return bool(c.execute("SELECT 1 FROM chat_messages WHERE user_id=? AND phone LIKE ? LIMIT 1",(uid,'%'+last10)).fetchone())
+    for x in c.execute("SELECT phone,user_id FROM chat_messages WHERE user_id IS NOT NULL ORDER BY id DESC").fetchall(): _own(x['phone'],x['user_id'])
+    return own
+
+def _user_owns(c,uid,last10):
+    return _owner_map(c).get(last10)==uid
 
 def cleanup_old_chats():
     """Keep the database small: delete chats, send history and webhook audit rows older than
@@ -2041,7 +2046,7 @@ def mark_chat_read(phone:str,u=Depends(current_user)):
     try:
         if not _chat_phone_allowed(c,digits,u): raise HTTPException(403,'This conversation is not assigned to your HR account.')
         if u['role']=='admin': c.execute("UPDATE chat_messages SET admin_read=1 WHERE phone=? AND direction='IN'",(digits,))
-        else: c.execute("UPDATE chat_messages SET is_read=1 WHERE phone=? AND user_id=? AND direction='IN'",(digits,u['id']))
+        else: c.execute("UPDATE chat_messages SET is_read=1 WHERE phone=? AND direction='IN'",(digits,))
         c.commit(); return {'ok':True,'marked_read':True}
     finally: c.close()
 
@@ -2830,21 +2835,14 @@ def chats(u=Depends(current_user)):
         rows=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(admin_read,0)=0 THEN 1 ELSE 0 END) unread_count,SUM(CASE WHEN direction='IN' THEN 1 ELSE 0 END) in_count,SUM(CASE WHEN direction='IN' AND COALESCE(is_read,0)=0 THEN 1 ELSE 0 END) hr_unread FROM chat_messages GROUP BY phone HAVING SUM(CASE WHEN direction='IN' THEN 1 ELSE 0 END)>0 ORDER BY last_at DESC LIMIT 500").fetchall()
         sent=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count FROM logs WHERE created_at>=? GROUP BY phone ORDER BY last_at DESC LIMIT 500",(_chat_cutoff(),)).fetchall()
     else:
-        rows=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(is_read,0)=0 THEN 1 ELSE 0 END) unread_count FROM chat_messages WHERE user_id=? GROUP BY phone HAVING SUM(CASE WHEN direction='IN' THEN 1 ELSE 0 END)>0 ORDER BY last_at DESC LIMIT 300",(u['id'],)).fetchall()
-        sent=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count FROM logs WHERE user_id=? AND created_at>=? GROUP BY phone ORDER BY last_at DESC LIMIT 300",(u['id'],_chat_cutoff())).fetchall()
+        own_map=_owner_map(c)
+        mine=lambda r: own_map.get(re.sub(r'\D','',str(r['phone'] or ''))[-10:])==u['id']
+        rows=[r for r in c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count,SUM(CASE WHEN direction='IN' AND COALESCE(is_read,0)=0 THEN 1 ELSE 0 END) unread_count FROM chat_messages GROUP BY phone HAVING SUM(CASE WHEN direction='IN' THEN 1 ELSE 0 END)>0 ORDER BY last_at DESC").fetchall() if mine(r)][:300]
+        sent=c.execute("SELECT phone,MAX(candidate_name) candidate_name,MAX(created_at) last_at,COUNT(*) message_count FROM logs WHERE user_id=? AND created_at>=? GROUP BY phone ORDER BY last_at DESC",(u['id'],_chat_cutoff())).fetchall()
     own={}; hr={}
     if u['role']=='admin':
         hr={x['id']:x['username'] for x in c.execute("SELECT id,username FROM users WHERE role='hr'").fetchall()}
-        def _own(ph,uid,force=True):
-            k=re.sub(r'\D','',str(ph or ''))[-10:]
-            if k and uid in hr and (force or k not in own): own[k]=uid
-        for x in c.execute("SELECT phone,user_id FROM logs WHERE created_at>=? AND COALESCE(phone,'')<>'' ORDER BY id ASC",(_chat_cutoff(),)).fetchall(): _own(x['phone'],x['user_id'])
-        try:
-            for x in c.execute("SELECT phone,user_id FROM chat_contacts").fetchall(): _own(x['phone'],x['user_id'],False)
-        except Exception:
-            try: c.rollback()
-            except Exception: pass
-        for x in c.execute("SELECT DISTINCT phone,user_id FROM chat_messages WHERE user_id IS NOT NULL").fetchall(): _own(x['phone'],x['user_id'],False)
+        own={k:v for k,v in _owner_map(c).items() if v in hr}
     merged={re.sub(r'\D','',str(r['phone'] or '')):dict(r) for r in rows}
     for r in sent:
         key=re.sub(r'\D','',str(r['phone'] or ''))
@@ -2867,11 +2865,12 @@ def chat_media(msg_id:int,u=Depends(current_user)):
     from urllib.parse import urlparse
     c=db()
     try:
-        row=c.execute("SELECT user_id,media_url FROM chat_messages WHERE id=?",(msg_id,)).fetchone()
+        row=c.execute("SELECT phone,media_url FROM chat_messages WHERE id=?",(msg_id,)).fetchone()
+        allowed=bool(row) and _chat_phone_allowed(c,re.sub(r'\D','',str(row['phone'] or '')),u)
     finally:
         c.close()
     if not row or not (row['media_url'] or '').strip(): raise HTTPException(404,'No file attached to this message')
-    if u['role']!='admin' and row['user_id']!=u['id']: raise HTTPException(403,'Not allowed')
+    if not allowed: raise HTTPException(403,'Not allowed')
     url=row['media_url'].strip(); host=(urlparse(url).hostname or '').lower()
     if not url.startswith('https://') or not (host=='doubletick.io' or host.endswith('.doubletick.io')):
         raise HTTPException(400,'File link is not a DoubleTick media URL')
@@ -3051,7 +3050,9 @@ def chat_detail(phone:str,u=Depends(current_user)):
         incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? ORDER BY id ASC LIMIT 1000',(digits,)).fetchall()
         outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text,retried_at FROM logs WHERE REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",('%'+digits[-10:],_chat_cutoff())).fetchall()
     else:
-        incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? AND user_id=? ORDER BY id ASC LIMIT 1000',(digits,u['id'])).fetchall()
+        if not _chat_phone_allowed(c,digits,u):
+            c.close(); raise HTTPException(403,'This conversation is not assigned to your HR account.')
+        incoming=c.execute('SELECT id,user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id,created_at FROM chat_messages WHERE phone=? ORDER BY id ASC LIMIT 1000',(digits,)).fetchall()
         outgoing=c.execute("SELECT id,user_id,phone,candidate_name,'OUT' direction,kind message_type,template_name content,'' media_url,provider_message_id,created_at,status,detail,body_text,retried_at FROM logs WHERE user_id=? AND REPLACE(REPLACE(REPLACE(phone,'+',''),' ',''),'-','') LIKE ? AND created_at>=? ORDER BY id ASC LIMIT 1000",(u['id'],'%'+digits[-10:],_chat_cutoff())).fetchall()
     items=[dict(x) for x in incoming]+[dict(x) for x in outgoing]
     items.sort(key=lambda x:str(x.get('created_at') or ''))
