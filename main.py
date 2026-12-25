@@ -17,6 +17,16 @@ SECRET=os.getenv('APP_SECRET','').strip()
 if not SECRET: SECRET='dev-'+secrets.token_urlsafe(32)
 app=FastAPI(title='Space Consultant Recruitment Messaging API', version='1.0.0')
 
+@app.middleware('http')
+async def desktop_app_only(request: Request, call_next):
+    """If DESKTOP_APP_KEY is set, the dashboard opens only inside the desktop app (which blocks screen capture)."""
+    key=os.getenv('DESKTOP_APP_KEY','').strip(); path=request.url.path
+    public=('/api/webhooks/','/api/email-images/')
+    if key and (path=='/' or path.startswith(('/api/','/static/'))) and not path.startswith(public):
+        if not secrets.compare_digest(request.headers.get('x-app-key','').encode(),key.encode()):
+            return Response('Please open this dashboard in the Space Consultant desktop app.',status_code=403)
+    return await call_next(request)
+
 # DATABASE_URL selects PostgreSQL; otherwise local SQLite is used.
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 try:
@@ -2410,28 +2420,19 @@ def _run_email_job(job,todo,tpl,subject_override,user_id):
         try: c.close()
         except Exception: pass
 
-@app.post('/api/csv/send-email')
-def send_csv_email(x:EmailSendIn,u=Depends(current_user)):
-    item=_csv_uploads.get(x.upload_id)
-    if not item or item['user_id']!=u['id']: raise HTTPException(404,'CSV upload expired. Please upload it again.')
-    if not x.candidate_ids: raise HTTPException(400,'Select at least one CSV row.')
-    if not x.confirm_opt_in: raise HTTPException(400,'Confirm that every selected contact agreed to receive emails from you.')
-    if not os.getenv('BREVO_API_KEY','').strip() or not os.getenv('BREVO_SENDER_EMAIL','').strip():
-        raise HTTPException(503,'Email is not configured. Set BREVO_API_KEY and BREVO_SENDER_EMAIL in the backend environment variables.')
-    rows=item.get('candidates') or [_csv_candidate(r) for r in item['rows']]
-    wanted=set(x.candidate_ids)
+def _queue_email_campaign(pairs,template_id,subject,u):
+    """Send one email template through Brevo to (row_id, candidate) pairs in the background."""
     c=db()
     try:
         _ensure_email_tables(c)
-        tpl=c.execute("SELECT * FROM email_templates WHERE id=? AND user_id=?",(x.template_id,u['id'])).fetchone()
+        tpl=c.execute("SELECT * FROM email_templates WHERE id=? AND user_id=?",(template_id,u['id'])).fetchone()
         if not tpl: raise HTTPException(404,'Email template not found')
         tpl=dict(tpl)
         from datetime import datetime, timedelta, timezone
         cut=(datetime.now(timezone.utc)-timedelta(days=RESEND_BLOCK_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
         recent={str(r['email'] or '').lower() for r in c.execute("SELECT email FROM email_logs WHERE created_at>=? AND status='SENT' AND COALESCE(template_name,'')<>'Reply'",(cut,)).fetchall()}
         todo=[]; seen=set(); invalid=0; dup=0; recent_n=0
-        for i,cand in enumerate(rows):
-            if str(i) not in wanted: continue
+        for i,cand in pairs:
             em=cand.get('email') or ''
             if not em: invalid+=1; continue
             if em in seen: dup+=1; continue
@@ -2445,8 +2446,49 @@ def send_csv_email(x:EmailSendIn,u=Depends(current_user)):
     _email_jobs[job_id]=job
     for k in list(_email_jobs):
         if time.time()-_email_jobs[k]['created']>7200: _email_jobs.pop(k,None)
-    threading.Thread(target=_run_email_job,args=(job,todo,tpl,x.subject.strip(),u['id']),daemon=True).start()
+    threading.Thread(target=_run_email_job,args=(job,todo,tpl,str(subject or '').strip(),u['id']),daemon=True).start()
     return {'ok':True,'job_id':job_id,**{k:v for k,v in job.items() if k not in ('user_id','created')}}
+
+def _airtable_email(row):
+    """First valid address found in any Airtable column whose name looks like email."""
+    cols=sorted(row.items(),key=lambda kv: 0 if _csv_norm(kv[0]) in ('email','emailid','emailaddress','mailid') else 1)
+    for k,v in cols:
+        nk=_csv_norm(k)
+        if 'email' not in nk and 'mailid' not in nk: continue
+        for part in re.split(r'[\s,;/<>]+',' '.join(values(v))):
+            if EMAIL_RE.match(part): return part.lower()
+    return ''
+
+class AirtableEmailIn(BaseModel): candidate_ids:list[str]; template_id:int; subject:str=''; confirm_opt_in:bool=False
+
+@app.post('/api/send-email')
+def send_airtable_email(x:AirtableEmailIn,u=Depends(current_user)):
+    if not x.candidate_ids: raise HTTPException(400,'Select at least one candidate.')
+    if not x.confirm_opt_in: raise HTTPException(400,'Confirm that every selected contact agreed to receive emails from you.')
+    if not os.getenv('BREVO_API_KEY','').strip() or not os.getenv('BREVO_SENDER_EMAIL','').strip():
+        raise HTTPException(503,'Email is not configured. Set BREVO_API_KEY and BREVO_SENDER_EMAIL in the backend environment variables.')
+    wanted=set(x.candidate_ids); pairs=[]
+    for r in records_for(u):
+        rid=row_for(r)['id']
+        if rid not in wanted: continue
+        f=candidate_fields(r)
+        cand={k:', '.join(values(f.get(k))) for k in ('name','phone','specialization','city','state')}
+        cand['email']=_airtable_email(r)
+        pairs.append((rid,cand))
+    return _queue_email_campaign(pairs,x.template_id,x.subject,u)
+
+@app.post('/api/csv/send-email')
+def send_csv_email(x:EmailSendIn,u=Depends(current_user)):
+    item=_csv_uploads.get(x.upload_id)
+    if not item or item['user_id']!=u['id']: raise HTTPException(404,'CSV upload expired. Please upload it again.')
+    if not x.candidate_ids: raise HTTPException(400,'Select at least one CSV row.')
+    if not x.confirm_opt_in: raise HTTPException(400,'Confirm that every selected contact agreed to receive emails from you.')
+    if not os.getenv('BREVO_API_KEY','').strip() or not os.getenv('BREVO_SENDER_EMAIL','').strip():
+        raise HTTPException(503,'Email is not configured. Set BREVO_API_KEY and BREVO_SENDER_EMAIL in the backend environment variables.')
+    rows=item.get('candidates') or [_csv_candidate(r) for r in item['rows']]
+    wanted=set(x.candidate_ids)
+    pairs=[(i,cand) for i,cand in enumerate(rows) if str(i) in wanted]
+    return _queue_email_campaign(pairs,x.template_id,x.subject,u)
 
 @app.get('/api/email-jobs/{job_id}')
 def email_job_status(job_id:str,u=Depends(current_user)):
