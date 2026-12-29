@@ -1927,9 +1927,12 @@ def send(x:SendIn,u=Depends(current_user)):
     skipped=[]
     try:
         recent=_recently_messaged(c,[str(candidate_fields(r).get('phone') or '') for r in found])
-        keep=[]
+        keep=[]; in_batch=set()
         for r in found:
-            f0=candidate_fields(r); hit=recent.get(re.sub(r'\D','',str(f0.get('phone') or ''))[-10:])
+            f0=candidate_fields(r); num=re.sub(r'\D','',str(f0.get('phone') or ''))[-10:]; hit=recent.get(num)
+            if num and not hit and num in in_batch:
+                skipped.append({'name':str(f0.get('name') or ''),'status':'SKIPPED_RECENT','detail':'Same number is selected more than once','message_id':''}); continue
+            in_batch.add(num)
             if hit: skipped.append({'name':str(f0.get('name') or ''),'status':'SKIPPED_RECENT','detail':f'Already messaged on {hit[0]} (within {RESEND_BLOCK_DAYS} days)','message_id':''})
             else: keep.append(r)
         found=keep
