@@ -242,6 +242,47 @@ def display_states(v):
 def row_for(r):
     f=candidate_fields(r)
     return {'id':r.get('_record_id') or str(abs(hash(json.dumps(r,sort_keys=True,default=str)))), 'name':str(f.get('name') or ''),'phone':str(f.get('phone') or ''),'specialization':values(f.get('specialization')),'state':display_states(f.get('state')),'city':values(f.get('city')),'raw':r}
+def _created_raw(r):
+    """Value of the Airtable creation-date column (Created, Created Time, Creation Date...)."""
+    for k,v in r.items():
+        nk=re.sub(r'[^a-z]','',str(k).lower())
+        if nk!='recordid' and ('creat' in nk or nk=='dateadded') and not nk.endswith('by'):
+            got=values(v)
+            if got and re.search(r'\d',got[0]): return got[0]
+    return ''
+
+def add_created_dates(rows):
+    """Set row['created'] to YYYY-MM-DD. Day/month order is detected per Airtable link;
+    if every date is ambiguous, AIRTABLE_DATE_ORDER (DMY by default) is used."""
+    from datetime import date, datetime
+    default=os.getenv('AIRTABLE_DATE_ORDER','DMY').strip().upper()
+    link=lambda x:str(x['id']).split(':',1)[0]
+    slash=re.compile(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})')
+    order={}
+    for x in rows:
+        g=slash.match(_created_raw(x['raw']))
+        if g:
+            if int(g[1])>12: order[link(x)]='DMY'
+            elif int(g[2])>12: order[link(x)]='MDY'
+    for x in rows:
+        s=_created_raw(x['raw']).strip(); x['created']=''
+        try:
+            iso=re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})',s); g=slash.match(s)
+            if iso: x['created']=date(int(iso[1]),int(iso[2]),int(iso[3])).isoformat()
+            elif g:
+                a,b=int(g[1]),int(g[2])
+                day,month=(a,b) if order.get(link(x),default)=='DMY' else (b,a)
+                x['created']=date(int(g[3]),month,day).isoformat()
+            elif s:
+                word=re.match(r'^([A-Za-z]+ \d{1,2}, \d{4}|\d{1,2} [A-Za-z]+,? \d{4})',s)
+                if word:
+                    t=word[1].replace(',','')
+                    for fmt in ('%B %d %Y','%b %d %Y','%d %B %Y','%d %b %Y'):
+                        try: x['created']=datetime.strptime(t,fmt).date().isoformat(); break
+                        except ValueError: pass
+        except ValueError: pass
+    return rows
+
 def replace_vars(text,c):
     f=candidate_fields(c)
     d={'name':f.get('name',''),'doctor_name':f.get('name',''),'specialization':f.get('specialization',''),'city':f.get('city',''),'state':f.get('state','')}
@@ -915,7 +956,7 @@ def candidates(
 
     # Build dropdown options from the complete source list BEFORE filtering.
     # This prevents a selected filter from removing other available options.
-    all_data = [row_for(r) for r in records_for(u,force_refresh=refresh)]
+    all_data = add_created_dates([row_for(r) for r in records_for(u,force_refresh=refresh)])
     specs = sorted({v for x in all_data for v in x['specialization']}, key=str.casefold)
     states = sorted({v for x in all_data for v in x['state']}, key=str.casefold)
     cities = sorted({v for x in all_data for v in x['city']}, key=str.casefold)
