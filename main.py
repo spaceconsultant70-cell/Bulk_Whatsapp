@@ -2,6 +2,7 @@ import logging, os, re, json, hmac, hashlib, secrets, sqlite3, time, requests, t
 from pathlib import Path
 from typing import Optional
 import csv, io
+import autoreply
 from fastapi import FastAPI, HTTPException, Depends, Header, Request, UploadFile, File
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1493,6 +1494,7 @@ def _handle_meta_raw_payload(payload, logger):
                     c.execute("INSERT INTO chat_messages(user_id,phone,candidate_name,direction,message_type,content,media_url,provider_message_id) VALUES(?,?,?,?,?,?,?,?)",
                               (owner['user_id'] if owner else None,phone,name,'IN',mtype,text[:5000],'',mid))
                     saved+=1
+                    autoreply.schedule(phone)
         c.commit()
     except Exception:
         c.rollback(); logger.exception("Meta raw webhook processing failed"); raise HTTPException(500,'Could not process webhook')
@@ -1501,6 +1503,30 @@ def _handle_meta_raw_payload(payload, logger):
     _dt_audit('META_RAW','','','','',f'messages_saved={saved} duplicates={skipped} statuses_ignored={statuses}',payload,
               'meta_raw_messages_saved' if saved else ('meta_raw_status_ignored' if statuses else 'meta_raw_nothing'))
     return {'ok':True,'format':'meta_raw','saved':saved,'duplicates':skipped,'statuses_ignored':statuses}
+
+autoreply.init(db=db,owner=_lookup_owner,kv_get=_kv_get,kv_set=_kv_set)
+
+class AutoReplyIn(BaseModel):
+    enabled:bool=True; intro:str=''; followup:str=''; thanks:str=''; signature:str=''; ask:list[str]=[]; questions:dict={}
+
+def _auto_reply_view(cfg):
+    return {**cfg,'labels':{k:v[0] for k,v in autoreply.FIELDS.items()},'server_on':os.getenv('AUTO_REPLY','').strip().lower()=='on'}
+
+@app.get('/api/auto-reply')
+def get_auto_reply(u=Depends(current_user)):
+    c=db()
+    try: saved=json.loads(_kv_get(c,'arcfg:%s'%u['id']) or '{}')
+    finally: c.close()
+    return _auto_reply_view(autoreply.config(saved))
+
+@app.put('/api/auto-reply')
+def save_auto_reply(x:AutoReplyIn,u=Depends(current_user)):
+    cfg=autoreply.config(x.dict())
+    if cfg['enabled'] and not cfg['ask']: raise HTTPException(400,'Select at least one detail to ask for.')
+    c=db()
+    try: _kv_set(c,'arcfg:%s'%u['id'],json.dumps(cfg))
+    finally: c.close()
+    return _auto_reply_view(cfg)
 
 @app.get('/api/webhooks/doubletick')
 async def doubletick_webhook_verify(request: Request,
@@ -1773,6 +1799,7 @@ async def doubletick_webhook(request: Request, x_webhook_secret: Optional[str] =
                      str(text_value)[:5000], media_url[:2000], message_id)
                 )
                 c.commit()
+            autoreply.schedule(phone_digits)
             _dt_audit(event or 'MESSAGE_RECEIVED', message_id, phone_digits, '', 'IN',
                       'assigned_user_id=%s' % user_id, payload,
                       'incoming_duplicate' if duplicate else ('incoming_saved_assigned' if user_id else 'incoming_saved_unassigned_admin_only'))
